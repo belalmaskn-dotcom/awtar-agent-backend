@@ -84,12 +84,18 @@ function alreadySeen(id) {
 }
 
 app.post('/webhook', (req, res) => {
-  if (!validSignature(req)) return res.sendStatus(403);
+  if (!validSignature(req)) {
+    console.error('🚫 ويب هوك مرفوض: التوقيع غلط (راجع META_APP_SECRET)');
+    return res.sendStatus(403);
+  }
 
   // Meta تحتاج 200 بسرعة، فنرد الأول ونكمل الشغل
   res.sendStatus(200);
 
   const body = req.body;
+  console.log(
+    `📨 ويب هوك وصل: ${body?.object || '?'} / ${body?.entry?.[0]?.changes?.[0]?.field || '?'}`
+  );
   if (body?.object !== 'whatsapp_business_account') return;
 
   for (const entry of body.entry || []) {
@@ -101,6 +107,7 @@ app.post('/webhook', (req, res) => {
         if (alreadySeen(message.id)) continue;
 
         const from = normalizePhone(message.from);
+        console.log(`📩 رسالة واردة من ...${from.slice(-4)} نوعها ${message.type}`);
         const contact = contacts.find((c) => normalizePhone(c.wa_id) === from);
         const name = contact?.profile?.name || '';
 
