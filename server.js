@@ -116,6 +116,55 @@ app.post('/webhook', (req, res) => {
 
 registerDashboard(app, { report });
 
+// ---------- سياسة الخصوصية (Meta تطلب رابط لها لنشر التطبيق) ----------
+
+function privacyHtml() {
+  const company = config.COMPANY_NAME;
+  const contact = config.CONTACT_NUMBER
+    ? `<p>للتواصل بخصوص بياناتك: ${config.CONTACT_NUMBER}</p>`
+    : '<p>للتواصل بخصوص بياناتك: راسلنا على نفس رقم الواتساب الذي تتواصل معنا عليه.</p>';
+
+  return `<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>سياسة الخصوصية — ${company}</title>
+<style>
+  body { font-family: Tahoma, Arial, sans-serif; max-width: 760px; margin: 0 auto; padding: 24px; line-height: 1.9; color: #222; }
+  h1 { font-size: 24px; } h2 { font-size: 18px; margin-top: 28px; }
+</style>
+</head>
+<body>
+<h1>سياسة الخصوصية</h1>
+<p>${company} تقدم خدمة الرد على استفسارات العملاء العقارية عبر واتساب. توضح هذه الصفحة كيف نتعامل مع بياناتك عند التواصل معنا.</p>
+
+<h2>البيانات التي نجمعها</h2>
+<p>رقم هاتفك واسمك الظاهر في واتساب، ومحتوى رسائلك التي ترسلها لنا، وطلبك العقاري (نوع العقار، الحي، الميزانية، طلب المعاينة).</p>
+
+<h2>كيف نستخدم بياناتك</h2>
+<p>نستخدمها للرد على استفساراتك، وعرض العقارات المناسبة لك، وتنسيق طلبات المعاينة مع فريقنا، وتحسين الخدمة. لا نبيع بياناتك لأي جهة.</p>
+
+<h2>الجهات التي تعالج البيانات</h2>
+<p>تتم معالجة الرسائل عبر منصة واتساب للأعمال من شركة Meta، وخدمة ذكاء اصطناعي لفهم الرسائل وصياغة الردود، واستضافة سحابية لتخزين البيانات. وقد نشارك رقمك مع وسيط العقار أو فريقنا فقط عند طلبك معاينة عقار.</p>
+
+<h2>مدة الاحتفاظ</h2>
+<p>نحتفظ بالمحادثات للمدة اللازمة لخدمتك ومتابعة طلبك، ويمكنك طلب حذفها في أي وقت.</p>
+
+<h2>حقوقك</h2>
+<p>يمكنك طلب الاطلاع على بياناتك أو تصحيحها أو حذفها، أو إيقاف التواصل معك بإرسال رسالة لنا.</p>
+
+${contact}
+<p>آخر تحديث: ${riyadhDateString()}</p>
+</body>
+</html>`;
+}
+
+app.get('/privacy', (req, res) => {
+  res.set('Content-Type', 'text/html; charset=utf-8');
+  res.send(privacyHtml());
+});
+
 // ---------- رابط احتياطي للتقرير (لو الخطة مجانية والسيرفر بينام) ----------
 // /cron/daily-report?key=REPORT_CRON_TOKEN
 
