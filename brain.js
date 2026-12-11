@@ -1,0 +1,327 @@
+// brain.js — عقل البوت: يستقبل رسالة العميل، يرد، يعرض العقارات بصورها،
+// ولما العميل يطلب معاينة يبعت للمدير رقم العميل + العقار + رقم الوسيط.
+const config = require('./config');
+const { pool } = require('./db');
+const wa = require('./whatsapp');
+const ai = require('./ai');
+const { normalizePhone, localPhone, sleep } = require('./utils');
+
+const HISTORY_LIMIT = 16;
+
+const FALLBACK_REPLY =
+  'أهلاً وحياك الله 🌹 وصلتنا رسالتك، وبيتواصل معك أحد من فريقنا بأقرب وقت.';
+
+function isManager(phone) {
+  return config.MANAGER_NUMBERS.includes(normalizePhone(phone));
+}
+
+function extractText(message) {
+  if (!message) return '';
+  if (message.type === 'text') return String(message.text?.body || '').trim();
+  if (message.type === 'button') return String(message.button?.text || message.button?.payload || '').trim();
+  if (message.type === 'interactive') {
+    const i = message.interactive || {};
+    return String(i.button_reply?.title || i.list_reply?.title || '').trim();
+  }
+  return '';
+}
+
+// ---------- قاعدة البيانات ----------
+
+async function saveMessage(phone, role, content, propertyId = null) {
+  await pool.query(
+    `INSERT INTO conversations (customer_phone, role, content, property_id) VALUES ($1, $2, $3, $4)`,
+    [phone, role, content, propertyId]
+  );
+}
+
+async function getHistory(phone) {
+  const r = await pool.query(
+    `SELECT role, content FROM (
+       SELECT id, role, content FROM conversations
+       WHERE customer_phone = $1 ORDER BY id DESC LIMIT $2
+     ) t ORDER BY id ASC`,
+    [phone, HISTORY_LIMIT]
+  );
+  return r.rows;
+}
+
+async function getActiveProperties() {
+  const r = await pool.query(
+    `SELECT id, title, formatted_text, purpose, property_type, city, district, price
+     FROM properties WHERE status = 'active' ORDER BY id DESC LIMIT 120`
+  );
+  return r.rows;
+}
+
+async function getPropertyFull(id) {
+  const r = await pool.query(`SELECT * FROM properties WHERE id = $1`, [id]);
+  return r.rows[0] || null;
+}
+
+async function getPropertyImages(id) {
+  const r = await pool.query(
+    `SELECT token FROM property_images WHERE property_id = $1 ORDER BY position, id`,
+    [id]
+  );
+  return r.rows;
+}
+
+async function upsertCustomer(phone, name) {
+  await pool.query(
+    `INSERT INTO customers (phone, name, last_seen) VALUES ($1, $2, NOW())
+     ON CONFLICT (phone) DO UPDATE SET
+       last_seen = NOW(),
+       name = CASE WHEN customers.name = '' THEN EXCLUDED.name ELSE customers.name END`,
+    [phone, String(name || '').slice(0, 60)]
+  );
+}
+
+async function updateCustomerInfo(phone, { name, interest }) {
+  if (name) {
+    await pool.query(
+      `UPDATE customers SET name = $2 WHERE phone = $1 AND (name = '' OR name IS NULL)`,
+      [phone, name]
+    );
+  }
+  if (interest) {
+    await pool.query(`UPDATE customers SET interest = $2 WHERE phone = $1`, [phone, interest]);
+  }
+}
+
+// ---------- إرسال بطاقة العقار (صور + وصف) ----------
+
+function imageUrl(token) {
+  return `${config.PUBLIC_BASE_URL}/media/${token}.jpg`;
+}
+
+async function sendPropertyCard(phone, property) {
+  const images = (await getPropertyImages(property.id)).slice(0, config.MAX_IMAGES_PER_CARD);
+  const text = String(property.formatted_text || '').trim() || property.title;
+  let sentAny = false;
+
+  if (images.length && config.PUBLIC_BASE_URL) {
+    const captionFits = text.length <= 1000;
+    const first = await wa.sendImage(phone, imageUrl(images[0].token), captionFits ? text : '');
+    sentAny = first.ok;
+
+    if (first.ok && !captionFits) {
+      await sleep(300);
+      await wa.sendText(phone, text);
+    }
+
+    if (first.ok) {
+      for (const img of images.slice(1)) {
+        await sleep(400);
+        await wa.sendImage(phone, imageUrl(img.token));
+      }
+    } else {
+      // الصورة فشلت: نبعت الوصف على الأقل
+      const t = await wa.sendText(phone, text);
+      sentAny = t.ok;
+    }
+  } else {
+    const t = await wa.sendText(phone, text);
+    sentAny = t.ok;
+  }
+
+  return sentAny;
+}
+
+// ---------- تنبيهات المدير ----------
+
+async function notifyViewing({ phone, customerName, property, time }) {
+  const brokerName = property.broker_name || '';
+  const brokerLocal = property.broker_phone ? localPhone(property.broker_phone) : 'غير مسجل';
+  const brokerIntl = normalizePhone(property.broker_phone);
+  const customerLabel = customerName ? `${customerName} — ` : '';
+
+  const text =
+`🏠 طلب معاينة جديد
+
+👤 العميل: ${customerLabel}+${phone}
+💬 تواصل معه: https://wa.me/${phone}
+
+🏷️ العقار: #${property.id} — ${property.title}
+
+👨‍💼 صاحب العقار / الوسيط: ${brokerName ? brokerName + ' — ' : ''}${brokerLocal}
+${brokerIntl ? `💬 واتساب الوسيط: https://wa.me/${brokerIntl}` : ''}
+${time ? `\n⏰ الوقت المفضل للعميل: ${time}` : ''}
+
+العميل عايز يعاين العقار ده، والعقار عند الوسيط المذكور فوق.`.replace(/\n{3,}/g, '\n\n');
+
+  const details =
+    `العقار #${property.id} ${property.title} — الوسيط: ${brokerName ? brokerName + ' ' : ''}${brokerLocal}` +
+    `${time ? ` — الوقت: ${time}` : ''}`;
+
+  const delivered = await wa.alertManagers({
+    label: 'طلب معاينة جديد 🏠',
+    phone,
+    details,
+    text,
+  });
+
+  await pool.query(
+    `INSERT INTO manager_alerts
+       (kind, customer_phone, property_id, property_title, broker_name, broker_phone, note, delivered)
+     VALUES ('viewing', $1, $2, $3, $4, $5, $6, $7)`,
+    [phone, property.id, property.title, brokerName, property.broker_phone || '', time || '', delivered]
+  );
+
+  return delivered;
+}
+
+async function notifyQuestion({ phone, customerName, reason, lastMessage }) {
+  const customerLabel = customerName ? `${customerName} — ` : '';
+  const text =
+`🙋 عميل يحتاج تدخلك
+
+👤 العميل: ${customerLabel}+${phone}
+💬 تواصل معه: https://wa.me/${phone}
+
+📝 السبب: ${reason || 'سؤال البوت ما قدر يجاوبه'}
+${lastMessage ? `\nآخر رسالة منه:\n${lastMessage.slice(0, 300)}` : ''}`;
+
+  const delivered = await wa.alertManagers({
+    label: 'عميل يحتاج تدخلك 🙋',
+    phone,
+    details: `${reason || 'سؤال البوت ما قدر يجاوبه'}${lastMessage ? ` — آخر رسالة: ${lastMessage.slice(0, 150)}` : ''}`,
+    text,
+  });
+
+  await pool.query(
+    `INSERT INTO manager_alerts (kind, customer_phone, note, delivered)
+     VALUES ('question', $1, $2, $3)`,
+    [phone, reason || '', delivered]
+  );
+
+  return delivered;
+}
+
+// ---------- رسالة المدير (أوامر بسيطة) ----------
+
+async function handleManagerMessage(phone, text, report) {
+  const t = String(text || '').trim();
+
+  if (/تقرير/.test(t)) {
+    await report.sendLatestReportTo(phone);
+    return;
+  }
+
+  await wa.sendText(
+    phone,
+    'أهلاً بك 🌹 هنا توصلك تنبيهات العملاء والمعاينات.\nاكتب كلمة "تقرير" وتوصلك آخر تقرير يومي.'
+  );
+}
+
+// ---------- الدالة الرئيسية ----------
+
+async function handleIncoming(message, contactName, report) {
+  const phone = normalizePhone(message.from);
+  if (!phone) return;
+
+  await wa.markInbound(phone);
+
+  const text = extractText(message);
+
+  if (isManager(phone)) {
+    await handleManagerMessage(phone, text, report);
+    return;
+  }
+
+  await upsertCustomer(phone, contactName);
+
+  if (!text) {
+    await saveMessage(phone, 'user', '[رسالة غير نصية]');
+    const reply =
+      'أهلاً بك 🌹 حالياً أقدر أرد على الرسائل المكتوبة بس، تقدر تكتب لي طلبك (بيع أو إيجار، نوع العقار، الحي) وأنا حاضر.';
+    await wa.sendText(phone, reply);
+    await saveMessage(phone, 'assistant', reply);
+    return;
+  }
+
+  await saveMessage(phone, 'user', text);
+
+  const [history, properties] = await Promise.all([getHistory(phone), getActiveProperties()]);
+  const result = await ai.generateCustomerReply(history, properties);
+
+  if (!result) {
+    // الذكاء الاصطناعي ما اشتغل: نرد برد آمن وننبه المدير
+    await wa.sendText(phone, FALLBACK_REPLY);
+    await saveMessage(phone, 'assistant', FALLBACK_REPLY);
+    await notifyQuestion({
+      phone,
+      customerName: await customerName(phone),
+      reason: 'البوت ما قدر يرد (مشكلة تقنية مؤقتة)',
+      lastMessage: text,
+    });
+    return;
+  }
+
+  await updateCustomerInfo(phone, { name: result.customerName, interest: result.interest });
+
+  // 1) رد البوت
+  await wa.sendText(phone, result.reply);
+  await saveMessage(phone, 'assistant', result.reply);
+
+  // 2) بطاقات العقارات بصورها
+  const byId = new Map(properties.map((p) => [p.id, p]));
+  for (const id of result.showIds) {
+    if (!byId.has(id)) continue;
+    const full = await getPropertyFull(id);
+    if (!full || full.status !== 'active') continue;
+    await sleep(500);
+    const sent = await sendPropertyCard(phone, full);
+    if (sent) {
+      await saveMessage(
+        phone,
+        'assistant',
+        `[أرسلنا للعميل بطاقة العقار #${full.id}: ${full.title}]`,
+        full.id
+      );
+    }
+  }
+
+  // 3) طلب معاينة → المدير
+  if (result.viewingPropertyId) {
+    const prop = await getPropertyFull(result.viewingPropertyId);
+    if (prop) {
+      // نمنع تكرار نفس التنبيه لنفس العميل والعقار خلال 6 ساعات
+      const dup = await pool.query(
+        `SELECT 1 FROM manager_alerts
+         WHERE kind = 'viewing' AND customer_phone = $1 AND property_id = $2
+           AND created_at > NOW() - INTERVAL '6 hours' LIMIT 1`,
+        [phone, prop.id]
+      );
+      if (!dup.rowCount) {
+        await notifyViewing({
+          phone,
+          customerName: await customerName(phone),
+          property: prop,
+          time: result.viewingTime,
+        });
+      }
+    }
+  } else if (result.needsManager) {
+    const recent = await pool.query(
+      `SELECT 1 FROM manager_alerts
+       WHERE kind = 'question' AND customer_phone = $1 AND created_at > NOW() - INTERVAL '3 hours' LIMIT 1`,
+      [phone]
+    );
+    if (!recent.rowCount) {
+      await notifyQuestion({
+        phone,
+        customerName: await customerName(phone),
+        reason: result.managerReason,
+        lastMessage: text,
+      });
+    }
+  }
+}
+
+async function customerName(phone) {
+  const r = await pool.query(`SELECT name FROM customers WHERE phone = $1`, [phone]);
+  return r.rows[0]?.name || '';
+}
+
+module.exports = { handleIncoming, sendPropertyCard, isManager };
