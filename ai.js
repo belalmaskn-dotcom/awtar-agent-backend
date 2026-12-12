@@ -150,7 +150,7 @@ function buildCatalog(properties) {
       const purpose = p.purpose === 'sale' ? 'بيع' : p.purpose === 'rent' ? 'إيجار' : '';
       const price = p.price ? `${Number(p.price).toLocaleString('en-US')} ريال` : '';
       const place = [p.city, p.district].filter(Boolean).join('، ');
-      const summary = String(p.formatted_text || '').replace(/\s+/g, ' ').slice(0, 220);
+      const summary = String(p.formatted_text || '').replace(/\s+/g, ' ').slice(0, 170);
       return `#${p.id} | ${[purpose, p.property_type, place, price].filter(Boolean).join(' | ')} | ${summary}`;
     })
     .join('\n');

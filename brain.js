@@ -46,12 +46,58 @@ async function getHistory(phone) {
   return r.rows;
 }
 
-async function getActiveProperties() {
+// تنظيف عربي للمقارنة (تشكيل، همزات، ة/ه، ى/ي، أرقام)
+function normAr(t = '') {
+  return String(t)
+    .toLowerCase()
+    .replace(/[\u064B-\u0652\u0640]/g, '')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ى/g, 'ي')
+    .replace(/ة/g, 'ه')
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+}
+
+const STOP = new Set(['ابغي','ابغى','ابي','ابى','اريد','عندكم','عندك','هل','فيه','في','من','عن','على','مع','الي','اللي','وش','ايش','كم','لو','سلام','عليكم','مرحبا','هلا','اهلا','ممكن','لي','لنا','او','ثم','هذا','هذه','ابحث','ادور','محتاج','مناسب','مناسبه','عقار','عقارات','المدينه','المنوره','بالمدينه','للبيع','للايجار','الله','يعطيك','العافيه','شكرا','تمام','طيب','اوكي','نعم','لا'])
+
+const SYN = { فلل: 'فيلا', فيلات: 'فيلا', شقق: 'شقه', اراضي: 'ارض', مزارع: 'مزرعه', عمائر: 'عماره', استراحات: 'استراحه', ادوار: 'دور', محطات: 'محطه', فنادق: 'فندق' };
+
+// نختار العقارات الأقرب لكلام العميل (الكتالوج كبير، فما نرسلش كله للذكاء الاصطناعي)
+async function getActiveProperties(queryText = '') {
   const r = await pool.query(
     `SELECT id, title, formatted_text, purpose, property_type, city, district, price
-     FROM properties WHERE status = 'active' ORDER BY id DESC LIMIT 120`
+     FROM properties WHERE status = 'active' ORDER BY id DESC`
   );
-  return r.rows;
+  const rows = r.rows;
+  const LIMIT = 50;
+  if (rows.length <= LIMIT) return rows;
+
+  const q = normAr(queryText);
+  const tokens = [...new Set(
+    (q.match(/[\u0621-\u064Aa-z0-9]+/g) || [])
+      .map((w) => w.replace(/^(وال|بال|لل|ال)/, ''))
+      .map((w) => SYN[w] || w)
+      .map((w) => (w.endsWith('ات') && w.length > 4 ? w.slice(0, -2) : w))
+      .filter((w) => w.length >= 3 && !STOP.has(w) && !/^\d+$/.test(w))
+  )];
+  const wantsRent = /ايجار|اجار|مؤجر|للايجار/.test(q);
+  const wantsSale = /بيع|شراء|تملك|اشتري|اشتر/.test(q) || (!wantsRent && /ابغي اشتري|ابي اشتري/.test(q));
+
+  const scored = rows.map((p) => {
+    const head = normAr(`${p.property_type} ${p.district} ${p.city} ${p.title}`);
+    const body = normAr(String(p.formatted_text || '').slice(0, 400));
+    let score = 0;
+    for (const t of tokens) {
+      if (head.includes(t)) score += 4;
+      else if (body.includes(t)) score += 1;
+    }
+    if (wantsRent && p.purpose === 'rent') score += 3;
+    if (wantsRent && p.purpose === 'sale') score -= 3;
+    if (wantsSale && p.purpose === 'sale') score += 1;
+    return { p, score };
+  });
+
+  scored.sort((a, b) => b.score - a.score || b.p.id - a.p.id);
+  return scored.slice(0, LIMIT).map((x) => x.p);
 }
 
 async function getPropertyFull(id) {
@@ -242,7 +288,9 @@ async function handleIncoming(message, contactName, report) {
 
   await saveMessage(phone, 'user', text);
 
-  const [history, properties] = await Promise.all([getHistory(phone), getActiveProperties()]);
+  const history = await getHistory(phone);
+  const recentUserText = history.filter((h) => h.role === 'user').slice(-4).map((h) => h.content).join(' ');
+  const properties = await getActiveProperties(recentUserText);
   const result = await ai.generateCustomerReply(history, properties);
 
   if (!result) {
@@ -324,4 +372,4 @@ async function customerName(phone) {
   return r.rows[0]?.name || '';
 }
 
-module.exports = { handleIncoming, sendPropertyCard, isManager };
+module.exports = { handleIncoming, sendPropertyCard, isManager, getActiveProperties };
