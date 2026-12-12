@@ -4,6 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>لوحة أوتار النفوذ</title>
+<link rel="manifest" href="/admin/manifest.webmanifest">
+<meta name="theme-color" content="#0a111f">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="أوتار النفوذ">
+<link rel="apple-touch-icon" href="/admin/icon-192.png">
+<link rel="icon" href="/admin/icon-192.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet">
@@ -1191,6 +1199,9 @@
     if (r.loggedIn) showApp(); else showLogin();
   }).catch(showLogin);
 })();
+</script>
+<script>
+  if ('serviceWorker' in navigator) { try { navigator.serviceWorker.register('/admin/sw.js', { scope: '/admin' }).catch(function () {}); } catch (e) {} }
 </script>
 </body>
 </html>
