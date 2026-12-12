@@ -40,7 +40,7 @@ async function buildDailyReport(dateStr) {
     [dateStr]
   );
 
-  const viewings = alerts.rows.filter((a) => a.kind === 'viewing');
+  const viewings = alerts.rows.filter((a) => a.kind === 'viewing' || a.kind === 'handoff');
   const questions = alerts.rows.filter((a) => a.kind === 'question');
 
   const stats = {
@@ -75,8 +75,9 @@ async function buildDailyReport(dateStr) {
       if (ids && ids.length) lines.push(`🏷️ عقارات اتعرضت عليه: ${ids.map((n) => '#' + n).join('، ')}`);
 
       for (const v of viewings.filter((a) => a.customer_phone === c.phone)) {
+        const what = v.kind === 'handoff' ? `🔀 حُوّل للإدارة (${String(v.note || '').split(' | ')[0] || 'طلب'})` : '✅ طلب معاينة';
         lines.push(
-          `✅ طلب معاينة: #${v.property_id} ${v.property_title}` +
+          `${what}${v.property_id ? `: #${v.property_id} ${v.property_title}` : ''}` +
             (v.broker_phone
               ? ` — الوسيط: ${v.broker_name ? v.broker_name + ' ' : ''}${localPhone(v.broker_phone)}`
               : '')
