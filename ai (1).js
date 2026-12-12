@@ -1,7 +1,7 @@
 // ai.js — الكلام مع Claude: تنسيق وصف العقار + الرد على العملاء
 const axios = require('axios');
 const config = require('./config');
-const { stripPhones } = require('./utils');
+const { stripPhones, cleanSurrogates, safeSlice } = require('./utils');
 
 async function callClaude(system, messages, maxTokens = 1200) {
   if (!config.ANTHROPIC_API_KEY) {
@@ -15,8 +15,8 @@ async function callClaude(system, messages, maxTokens = 1200) {
       {
         model: config.CLAUDE_MODEL,
         max_tokens: maxTokens,
-        system,
-        messages,
+        system: cleanSurrogates(system),
+        messages: messages.map((m) => ({ ...m, content: cleanSurrogates(m.content) })),
       },
       {
         headers: {
@@ -86,7 +86,7 @@ async function formatProperty(rawText) {
     city: '',
     district: '',
     price: null,
-    formatted_text: stripPhones(raw).slice(0, 900),
+    formatted_text: safeSlice(stripPhones(raw), 900),
     ai: false,
   });
 
@@ -104,7 +104,7 @@ async function formatProperty(rawText) {
     district: String(data.district || '').trim().slice(0, 120),
     price: Number.isFinite(price) && price > 0 ? price : null,
     // حماية إضافية: نشيل أي رقم جوال لو الذكاء الاصطناعي نسيه
-    formatted_text: stripPhones(String(data.formatted_text)).slice(0, 1000),
+    formatted_text: safeSlice(stripPhones(String(data.formatted_text)), 1000),
     ai: true,
   };
 }
@@ -155,7 +155,7 @@ function buildCatalog(properties) {
       const purpose = p.purpose === 'sale' ? 'بيع' : p.purpose === 'rent' ? 'إيجار' : '';
       const price = p.price ? `${Number(p.price).toLocaleString('en-US')} ريال` : '';
       const place = [p.city, p.district].filter(Boolean).join('، ');
-      const summary = String(p.formatted_text || '').replace(/\s+/g, ' ').slice(0, 170);
+      const summary = safeSlice(String(p.formatted_text || '').replace(/\s+/g, ' '), 170);
       return `#${p.id} | ${[purpose, p.property_type, place, price].filter(Boolean).join(' | ')} | ${summary}`;
     })
     .join('\n');
@@ -175,9 +175,24 @@ async function generateCustomerReply(history, properties, isFirstMessage = false
   while (messages.length && messages[0].role !== 'user') messages.shift();
   if (!messages.length || messages[messages.length - 1].role !== 'user') return null;
 
-  const reply = await callClaude(chatSystem(buildCatalog(properties), isFirstMessage), messages, 900);
+  const reply = await callClaude(chatSystem(buildCatalog(properties), isFirstMessage), messages, 1500);
   const data = parseJson(reply);
-  if (!data || typeof data.reply !== 'string' || !data.reply.trim()) return null;
+  if (!data || typeof data.reply !== 'string' || !data.reply.trim()) {
+    // الموديل رجّع كلام عادي مش JSON: نستخدمه كرد بدل ما نرجع الرد الاحتياطي
+    const plain = String(reply || '').replace(/```(?:json)?/g, '').trim();
+    if (plain && !plain.includes('{') && plain.length <= 900) {
+      console.error('⚠️ رد الذكاء الاصطناعي مش JSON، استخدمناه كرد عادي');
+      return {
+        reply: plain,
+        showIds: [],
+        handoff: { needed: false, type: 'other', propertyIds: [], time: '', reason: '' },
+        customerName: '',
+        interest: '',
+      };
+    }
+    console.error('⚠️ رد الذكاء الاصطناعي مش مفهوم:', String(reply || '').slice(0, 300));
+    return null;
+  }
 
   const idList = (arr) =>
     (Array.isArray(arr) ? arr : [])

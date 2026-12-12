@@ -95,9 +95,9 @@ function registerDashboard(app, { report }) {
     return `${config.PUBLIC_BASE_URL}/media/${token}.jpg`;
   }
 
-  async function loadProperties(whereSql = '', params = []) {
+  async function loadProperties(whereSql = '', params = [], limit = 300, offset = 0) {
     const props = await pool.query(
-      `SELECT * FROM properties ${whereSql} ORDER BY id DESC LIMIT 300`,
+      `SELECT * FROM properties ${whereSql} ORDER BY id DESC LIMIT ${Number(limit) || 300} OFFSET ${Number(offset) || 0}`,
       params
     );
     if (!props.rowCount) return [];
@@ -130,11 +130,89 @@ function registerDashboard(app, { report }) {
     }));
   }
 
+  // قائمة العقارات: بحث + فلاتر + صفحات (limit/offset)
   app.get('/admin/api/properties', requireLogin, async (req, res) => {
     try {
-      res.json({ properties: await loadProperties() });
+      const q = req.query || {};
+      const where = [];
+      const params = [];
+      const add = (sql, v) => {
+        params.push(v);
+        where.push(sql.replace('?', `$${params.length}`));
+      };
+
+      const text = String(q.q || '').trim().slice(0, 80);
+      if (text) {
+        const digits = toEnglishDigits(text).replace(/\D/g, '');
+        params.push(`%${text}%`);
+        const i = params.length;
+        let cond = `(title ILIKE $${i} OR district ILIKE $${i} OR property_type ILIKE $${i} OR broker_name ILIKE $${i} OR raw_text ILIKE $${i} OR CAST(id AS TEXT) = TRIM('%' FROM $${i})`;
+        if (digits.length >= 4) {
+          params.push(`%${digits}%`);
+          cond += ` OR broker_phone LIKE $${params.length}`;
+        }
+        where.push(cond + ')');
+      }
+      if (['active', 'sold', 'hidden'].includes(q.status)) add('status = ?', q.status);
+      if (['sale', 'rent'].includes(q.purpose)) add('purpose = ?', q.purpose);
+      if (q.type) add('property_type = ?', String(q.type).slice(0, 60));
+      if (q.broker) add('broker_phone = ?', normalizePhone(q.broker));
+      if (String(q.no_images) === '1') where.push('NOT EXISTS (SELECT 1 FROM property_images i WHERE i.property_id = properties.id)');
+
+      const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+      const total = (await pool.query(`SELECT COUNT(*)::int AS n FROM properties ${whereSql}`, params)).rows[0].n;
+
+      const hasPaging = q.limit !== undefined;
+      const limit = hasPaging ? Math.min(Math.max(Number(q.limit) || 24, 1), 100) : 300;
+      const offset = hasPaging ? Math.max(Number(q.offset) || 0, 0) : 0;
+
+      res.json({ properties: await loadProperties(whereSql, params, limit, offset), total });
     } catch (err) {
       console.error('List properties error:', err.message);
+      res.status(500).json({ error: 'server_error' });
+    }
+  });
+
+  // تفاصيل عقار واحد
+  app.get('/admin/api/properties/:id(\\d+)', requireLogin, async (req, res) => {
+    try {
+      const [property] = await loadProperties('WHERE id = $1', [Number(req.params.id)]);
+      if (!property) return res.status(404).json({ error: 'not_found' });
+      const alerts = await pool.query(
+        `SELECT a.id, a.kind, a.customer_phone, a.note, a.delivered, a.created_at, c.name AS customer_name
+         FROM manager_alerts a LEFT JOIN customers c ON c.phone = a.customer_phone
+         WHERE a.property_id = $1 ORDER BY a.id DESC LIMIT 20`,
+        [property.id]
+      );
+      res.json({
+        property,
+        alerts: alerts.rows.map((a) => ({ ...a, customer_phone_local: localPhone(a.customer_phone) })),
+      });
+    } catch (err) {
+      res.status(500).json({ error: 'server_error' });
+    }
+  });
+
+  // أنواع العقارات والوسطاء (للفلاتر وتبويب الوسطاء)
+  app.get('/admin/api/facets', requireLogin, async (req, res) => {
+    try {
+      const types = await pool.query(
+        `SELECT property_type AS name, COUNT(*)::int AS n FROM properties
+         WHERE property_type <> '' GROUP BY property_type ORDER BY n DESC`
+      );
+      const brokers = await pool.query(
+        `SELECT broker_phone AS phone,
+                (ARRAY_AGG(NULLIF(broker_name, '') ORDER BY (broker_name = '') , id DESC))[1] AS name,
+                COUNT(*)::int AS n,
+                COUNT(*) FILTER (WHERE status = 'active')::int AS active
+         FROM properties WHERE broker_phone <> '' GROUP BY broker_phone ORDER BY n DESC`
+      );
+      res.json({
+        types: types.rows,
+        brokers: brokers.rows.map((b) => ({ ...b, name: b.name || '', phone_local: localPhone(b.phone) })),
+      });
+    } catch (err) {
+      console.error('Facets error:', err.message);
       res.status(500).json({ error: 'server_error' });
     }
   });
@@ -247,6 +325,14 @@ function registerDashboard(app, { report }) {
         if (!/^\d{9,15}$/.test(p)) return res.status(400).json({ error: 'phone_required', message: 'رقم الوسيط مش صحيح' });
         add('broker_phone', p);
       }
+      if (typeof b.property_type === 'string') add('property_type', b.property_type.trim().slice(0, 60));
+      if (typeof b.city === 'string') add('city', b.city.trim().slice(0, 80));
+      if (typeof b.district === 'string') add('district', b.district.trim().slice(0, 120));
+      if (typeof b.purpose === 'string' && ['sale', 'rent', ''].includes(b.purpose)) add('purpose', b.purpose);
+      if (b.price !== undefined) {
+        const n = Number(String(b.price ?? '').replace(/[^\d.]/g, ''));
+        add('price', Number.isFinite(n) && n > 0 ? n : null);
+      }
       if (typeof b.status === 'string' && ['active', 'sold', 'hidden'].includes(b.status)) add('status', b.status);
 
       if (!fields.length) return res.status(400).json({ error: 'nothing_to_update' });
@@ -328,7 +414,7 @@ function registerDashboard(app, { report }) {
         `SELECT c.phone, c.name, c.interest, c.first_seen, c.last_seen,
                 (SELECT content FROM conversations WHERE customer_phone = c.phone AND role = 'user'
                   ORDER BY id DESC LIMIT 1) AS last_message,
-                (SELECT COUNT(*)::int FROM manager_alerts WHERE customer_phone = c.phone AND kind = 'viewing') AS viewings
+                (SELECT COUNT(*)::int FROM manager_alerts WHERE customer_phone = c.phone AND kind IN ('viewing','handoff')) AS viewings
          FROM customers c ORDER BY c.last_seen DESC LIMIT 300`
       );
       res.json({
@@ -349,6 +435,71 @@ function registerDashboard(app, { report }) {
       );
       res.json({ messages: r.rows });
     } catch (err) {
+      res.status(500).json({ error: 'server_error' });
+    }
+  });
+
+  // تفاصيل عميل: بياناته + محادثته + تنبيهاته
+  app.get('/admin/api/customers/:phone', requireLogin, async (req, res) => {
+    try {
+      const phone = normalizePhone(req.params.phone);
+      const c = await pool.query(`SELECT phone, name, interest, first_seen, last_seen FROM customers WHERE phone = $1`, [phone]);
+      if (!c.rowCount) return res.status(404).json({ error: 'not_found' });
+      const msgs = await pool.query(
+        `SELECT role, content, created_at FROM conversations WHERE customer_phone = $1 ORDER BY id ASC LIMIT 500`,
+        [phone]
+      );
+      const alerts = await pool.query(
+        `SELECT id, kind, property_id, property_title, broker_name, broker_phone, note, delivered, created_at
+         FROM manager_alerts WHERE customer_phone = $1 ORDER BY id DESC LIMIT 50`,
+        [phone]
+      );
+      res.json({
+        customer: { ...c.rows[0], phone_local: localPhone(phone) },
+        messages: msgs.rows,
+        alerts: alerts.rows.map((a) => ({ ...a, broker_phone_local: a.broker_phone ? localPhone(a.broker_phone) : '' })),
+      });
+    } catch (err) {
+      res.status(500).json({ error: 'server_error' });
+    }
+  });
+
+  // نظرة عامة: أرقام + عملاء آخر 7 أيام + أحدث التنبيهات والعملاء
+  app.get('/admin/api/overview', requireLogin, async (req, res) => {
+    try {
+      const today = riyadhDateString();
+      const days = await pool.query(
+        `SELECT (created_at AT TIME ZONE 'Asia/Riyadh')::date::text AS d, COUNT(DISTINCT customer_phone)::int AS n
+         FROM conversations
+         WHERE role = 'user' AND created_at > NOW() - INTERVAL '10 days'
+         GROUP BY 1 ORDER BY 1`
+      );
+      const map = new Map(days.rows.map((r) => [r.d, r.n]));
+      const last7 = [];
+      for (let i = 6; i >= 0; i--) {
+        const d = shiftDate(today, -i);
+        last7.push({ date: d, n: map.get(d) || 0 });
+      }
+      const alerts = await pool.query(
+        `SELECT a.id, a.kind, a.customer_phone, a.property_id, a.property_title, a.broker_name, a.broker_phone,
+                a.note, a.delivered, a.created_at, c.name AS customer_name
+         FROM manager_alerts a LEFT JOIN customers c ON c.phone = a.customer_phone
+         ORDER BY a.id DESC LIMIT 6`
+      );
+      const customers = await pool.query(
+        `SELECT phone, name, interest, last_seen FROM customers ORDER BY last_seen DESC LIMIT 6`
+      );
+      res.json({
+        last7,
+        alerts: alerts.rows.map((a) => ({
+          ...a,
+          customer_phone_local: localPhone(a.customer_phone),
+          broker_phone_local: a.broker_phone ? localPhone(a.broker_phone) : '',
+        })),
+        customers: customers.rows.map((c) => ({ ...c, phone_local: localPhone(c.phone) })),
+      });
+    } catch (err) {
+      console.error('Overview error:', err.message);
       res.status(500).json({ error: 'server_error' });
     }
   });
@@ -379,10 +530,16 @@ function registerDashboard(app, { report }) {
       const r = await pool.query(
         `SELECT
            (SELECT COUNT(*)::int FROM properties WHERE status = 'active') AS active_properties,
+           (SELECT COUNT(*)::int FROM properties) AS total_properties,
+           (SELECT COUNT(*)::int FROM properties WHERE status = 'sold') AS sold_properties,
+           (SELECT COUNT(*)::int FROM properties WHERE status = 'hidden') AS hidden_properties,
+           (SELECT COUNT(*)::int FROM properties p WHERE NOT EXISTS (SELECT 1 FROM property_images i WHERE i.property_id = p.id)) AS no_image_properties,
+           (SELECT COUNT(*)::int FROM customers) AS customers_total,
+           (SELECT COUNT(*)::int FROM manager_alerts WHERE delivered = FALSE) AS undelivered_alerts,
            (SELECT COUNT(DISTINCT customer_phone)::int FROM conversations
               WHERE role = 'user' AND (created_at AT TIME ZONE 'Asia/Riyadh')::date = $1::date) AS customers_today,
            (SELECT COUNT(*)::int FROM manager_alerts
-              WHERE kind = 'viewing' AND (created_at AT TIME ZONE 'Asia/Riyadh')::date = $1::date) AS viewings_today`,
+              WHERE kind IN ('viewing','handoff') AND (created_at AT TIME ZONE 'Asia/Riyadh')::date = $1::date) AS viewings_today`,
         [today]
       );
       res.json({ ...r.rows[0], managers: config.MANAGER_NUMBERS.length });

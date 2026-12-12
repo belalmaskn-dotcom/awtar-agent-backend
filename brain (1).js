@@ -4,7 +4,7 @@ const config = require('./config');
 const { pool } = require('./db');
 const wa = require('./whatsapp');
 const ai = require('./ai');
-const { normalizePhone, localPhone, sleep } = require('./utils');
+const { normalizePhone, localPhone, sleep, safeSlice } = require('./utils');
 
 const HISTORY_LIMIT = 16;
 
@@ -119,7 +119,7 @@ async function upsertCustomer(phone, name) {
      ON CONFLICT (phone) DO UPDATE SET
        last_seen = NOW(),
        name = CASE WHEN customers.name = '' THEN EXCLUDED.name ELSE customers.name END`,
-    [phone, String(name || '').slice(0, 60)]
+    [phone, safeSlice(name, 60)]
   );
 }
 
@@ -246,7 +246,7 @@ async function notifyHandoff({ phone, customerName, type, properties, time, inte
 💬 تواصل معه: https://wa.me/${phone}
 ${interest ? `\n🎯 احتياجه: ${interest}` : ''}${time ? `\n⏰ الوقت المفضل: ${time}` : ''}${reason ? `\n📝 ملاحظة: ${reason}` : ''}
 ${propLines.length ? `\nالعقارات المرشحة وأرقام وسطائها:\n${propLines.join('\n')}` : '\n(ما حدد عقار معين — اعرف منه المطلوب)'}
-${lastMessage ? `\nآخر رسالة منه:\n${lastMessage.slice(0, 300)}` : ''}`.replace(/\n{3,}/g, '\n\n');
+${lastMessage ? `\nآخر رسالة منه:\n${safeSlice(lastMessage, 300)}` : ''}`.replace(/\n{3,}/g, '\n\n');
 
   const details =
     `${interest ? 'احتياجه: ' + interest + ' — ' : ''}` +
@@ -290,12 +290,12 @@ async function notifyQuestion({ phone, customerName, reason, lastMessage }) {
 💬 تواصل معه: https://wa.me/${phone}
 
 📝 السبب: ${reason || 'سؤال البوت ما قدر يجاوبه'}
-${lastMessage ? `\nآخر رسالة منه:\n${lastMessage.slice(0, 300)}` : ''}`;
+${lastMessage ? `\nآخر رسالة منه:\n${safeSlice(lastMessage, 300)}` : ''}`;
 
   const delivered = await wa.alertManagers({
     label: 'عميل يحتاج تدخلك 🙋',
     phone,
-    details: `${reason || 'سؤال البوت ما قدر يجاوبه'}${lastMessage ? ` — آخر رسالة: ${lastMessage.slice(0, 150)}` : ''}`,
+    details: `${reason || 'سؤال البوت ما قدر يجاوبه'}${lastMessage ? ` — آخر رسالة: ${safeSlice(lastMessage, 150)}` : ''}`,
     text,
   });
 
