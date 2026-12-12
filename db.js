@@ -60,6 +60,10 @@ async function initDb() {
     );
   `);
 
+  // إيقاف البوت لعميل معين (الإدارة تتولى الرد)
+  await pool.query(`ALTER TABLE customers ADD COLUMN IF NOT EXISTS bot_paused BOOLEAN NOT NULL DEFAULT FALSE;`);
+  await pool.query(`ALTER TABLE customers ADD COLUMN IF NOT EXISTS bot_paused_at TIMESTAMPTZ;`);
+
   await pool.query(`
     CREATE TABLE IF NOT EXISTS conversations (
       id SERIAL PRIMARY KEY,

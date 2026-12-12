@@ -38,7 +38,7 @@ async function saveMessage(phone, role, content, propertyId = null) {
 async function getHistory(phone) {
   const r = await pool.query(
     `SELECT role, content FROM (
-       SELECT id, role, content FROM conversations
+       SELECT id, CASE WHEN role = 'agent' THEN 'assistant' ELSE role END AS role, content FROM conversations
        WHERE customer_phone = $1 ORDER BY id DESC LIMIT $2
      ) t ORDER BY id ASC`,
     [phone, HISTORY_LIMIT]
@@ -340,6 +340,14 @@ async function handleIncoming(message, contactName, report) {
   }
 
   await upsertCustomer(phone, contactName);
+
+  // الإدارة وقفت البوت لهذا العميل: نسجل رسالته بس (تظهر في اللوحة) ومنردش
+  const paused = await pool.query(`SELECT bot_paused FROM customers WHERE phone = $1`, [phone]);
+  if (paused.rows[0]?.bot_paused) {
+    const label = text || (message.type === 'audio' ? '[رسالة صوتية]' : message.type === 'sticker' ? '[ستيكر]' : '[رسالة غير نصية]');
+    await saveMessage(phone, 'user', label);
+    return;
+  }
 
   if (!text) {
     const type = message.type;
