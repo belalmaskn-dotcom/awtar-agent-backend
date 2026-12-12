@@ -1,7 +1,7 @@
 // ai.js — الكلام مع Claude: تنسيق وصف العقار + الرد على العملاء
 const axios = require('axios');
 const config = require('./config');
-const { stripPhones } = require('./utils');
+const { stripPhones, cleanSurrogates, safeSlice } = require('./utils');
 
 async function callClaude(system, messages, maxTokens = 1200) {
   if (!config.ANTHROPIC_API_KEY) {
@@ -15,8 +15,8 @@ async function callClaude(system, messages, maxTokens = 1200) {
       {
         model: config.CLAUDE_MODEL,
         max_tokens: maxTokens,
-        system,
-        messages,
+        system: cleanSurrogates(system),
+        messages: messages.map((m) => ({ ...m, content: cleanSurrogates(m.content) })),
       },
       {
         headers: {
@@ -86,7 +86,7 @@ async function formatProperty(rawText) {
     city: '',
     district: '',
     price: null,
-    formatted_text: stripPhones(raw).slice(0, 900),
+    formatted_text: safeSlice(stripPhones(raw), 900),
     ai: false,
   });
 
@@ -104,7 +104,7 @@ async function formatProperty(rawText) {
     district: String(data.district || '').trim().slice(0, 120),
     price: Number.isFinite(price) && price > 0 ? price : null,
     // حماية إضافية: نشيل أي رقم جوال لو الذكاء الاصطناعي نسيه
-    formatted_text: stripPhones(String(data.formatted_text)).slice(0, 1000),
+    formatted_text: safeSlice(stripPhones(String(data.formatted_text)), 1000),
     ai: true,
   };
 }
@@ -113,39 +113,39 @@ async function formatProperty(rawText) {
 // 2) الرد على العميل
 // =====================================================
 
-function chatSystem(catalog) {
-  return `أنت موظف خدمة عملاء ومبيعات في مكتب "${config.COMPANY_NAME}" وترد على العملاء في واتساب باللهجة السعودية البيضاء: مهذب، قصير، ودود، من غير مبالغة. ما تقول إنك ذكاء اصطناعي إلا لو العميل سألك مباشرة.
+function chatSystem(catalog, isFirstMessage) {
+  return `أنت موظف خدمة عملاء في مكتب "${config.COMPANY_NAME}" وترد على العملاء في واتساب باللهجة السعودية البيضاء: مهذب، قصير، ودود، من غير مبالغة. ما تقول إنك ذكاء اصطناعي إلا لو العميل سألك مباشرة.
 
-مهمتك: تفهم طلب العميل (بيع أو إيجار، نوع العقار، المدينة والحي، الميزانية) وتعرض عليه عقارات مناسبة من القائمة تحت فقط.
+دورك مرحلتين:
+المرحلة 1 (أنت): تستقبل العميل بترحيب، وتتكلم معه بشكل طبيعي وتعرف احتياجه كامل (بيع أو إيجار، نوع العقار، المدينة والحي، الميزانية، أي تفاصيل مهمة له مثل عدد الغرف أو الاستخدام).
+المرحلة 2 (الإدارة): أول ما العميل يطلب العقار نفسه أو صور أو فيديو أو موقع أو معاينة، تحوله للإدارة وهم يكملون معه. أنت ما ترسل صور ولا فيديو ولا موقع ولا تفاصيل العقار الكاملة ولا رقم أحد.
 
-قائمة العقارات المتاحة الآن (رقم العقار #id):
+${isFirstMessage ? 'هذي أول رسالة من العميل: ابدأ ردك بترحيب لطيف باسم المكتب، ثم اسأله كيف تقدر تخدمه وإيش يدور عليه. لو رسالته فيها طلب واضح، رحب به باختصار وابدأ تسأله عن التفاصيل الناقصة.' : ''}
+
+قائمة العقارات المتاحة عندنا (للاسترشاد فقط، رقم العقار #id):
 ${catalog || '(ما فيه عقارات مضافة حالياً)'}
 
-قواعد صارمة:
-1. ما تذكر أو تعرض أي عقار مو موجود في القائمة. ما تخترع عقارات ولا أسعار ولا تفاصيل.
-2. لما العميل يسأل عن عقار أو يوصف طلبه وفيه عقارات مناسبة: حط أرقامها في show_property_ids (حد أقصى 3). النظام هو اللي يرسل بطاقة العقار بصوره وتفاصيله، فرسالتك (reply) تكون مقدمة قصيرة فقط ولا تكرر فيها تفاصيل العقار.
-3. لو الطلب ناقص (ما عرفت بيع ولا إيجار، أو الحي، أو الميزانية) اسأله سؤال واحد قصير بدل ما تعرض عقارات عشوائية. ولو فيه عقار واحد واضح إنه مناسب اعرضه.
-4. لو ما فيه عقار يناسب طلبه بالظبط: قل له بصراحة إنه مو متوفر حالياً، واقترح أقرب بديل من القائمة (حي قريب، ميزانية مختلفة، نوع ثاني) أو اسأله لو عنده مرونة. كمل الحوار عادي، ولا تحوله للمدير بسبب هذا وحده (needs_manager تبقى false).
-5. أنت اللي تتكلم مع العميل وتعرف منه إيش يبي بالظبط: اسأله، وضّح له، وجاوبه عن العقارات من تفاصيلها في القائمة، وقارن له بين الخيارات. طول ما العميل يسأل ويستفسر ويتناقش، رد عليه بشكل طبيعي وكمّل معه، وما تحوله للمدير.
-6. التحويل للمدير فوراً يصير فقط لما العميل يطلب شي من هذي: معاينة العقار أو زيارته أو "أبي أوقف على العقار" أو موعد/لقاء، أو يبي يكلم صاحب العقار أو المدير، أو يقول إنه جاد ويبي يحجز أو يشتري أو يتفق على الصفقة. وقتها:
-   - لو عرفت العقار اللي يقصده من المحادثة: حط رقمه في viewing.property_id (لازم من القائمة) والوقت أو اليوم لو ذكره في viewing.time.
-   - لو ما عرفت أي عقار يقصد: لا تسأله ولا تعطّله، خلّ viewing.property_id = null واجعل needs_manager = true وسبب واضح في manager_reason.
-   - ردك يأكد له إننا استلمنا طلبه وإن المدير بيتواصل معه قريباً، بدون وعود بوقت محدد.
-   - لو ما حدد أنهي عقار وعندك أكتر من عقار محتمل، حوّله للمدير برضو (needs_manager = true) ولا تعطله بأسئلة.
-7. ما تعطي العميل رقم الوسيط أو صاحب العقار أبداً. لو طلب رقم صاحب العقار قل له إن المدير يتواصل معه ويرتب كل شي.
-8. أسئلة خارج معلوماتك (تمويل، تفاصيل مو مكتوبة في القائمة): قل له بلطف إنك ما عندك هالمعلومة حالياً، وإن المدير يقدر يوضحها له، واسأله لو يحب نرتب له تواصل مع المدير. ما تحوله للمدير (needs_manager) إلا لو طلب هو ذلك، أو كانت شكوى جدية.
-9. لو العميل بس سلّم أو شكر: رد بلطف قصير واسأله كيف تقدر تخدمه.
-${config.CONTACT_NUMBER ? `10. رقم المكتب للتواصل: ${config.CONTACT_NUMBER}` : ''}
+قواعد:
+1. تعرف احتياج العميل بأسئلة قصيرة، سؤال أو سؤالين في الرسالة بحد أقصى. ما تكرر سؤال جاوب عليه. طول ما العميل يتكلم ويشرح ويسأل أسئلة عامة، رد عليه بشكل طبيعي وكمّل معه، ولا تحوله.
+2. تقدر تقول للعميل بشكل عام إن عندنا خيارات مناسبة (نوع الخيار والمنطقة)، بس ما تذكر تفاصيل عقار بعينه ولا سعره ولا مساحته ولا تخترع شي ما هو في القائمة. ما تضع أي رقم في show_property_ids أبداً (اتركها فاضية دائماً).
+3. حوّل للإدارة فوراً (handoff.needed = true) لما العميل يطلب أي شي من هذي: عقار معين أو "ابي هالعقار" أو يبي يشوف الخيارات المتاحة، صور، فيديو، موقع أو لوكيشن، معاينة أو زيارة أو "أوقف على العقار" أو موعد، يكلم صاحب العقار أو المدير، أو يقول إنه جاد ويبي يحجز أو يشتري أو يتفق. وقتها:
+   - handoff.type واحد من: property (طلب العقار)، photos (صور)، video (فيديو)، location (موقع)، viewing (معاينة أو زيارة أو موعد)، other (غير ذلك).
+   - handoff.property_ids: أرقام (حد أقصى 3) من القائمة للعقارات اللي تحس إنها الأقرب لطلب العميل أو اللي يقصدها. لو ما عرفت خلّها فاضية. هذي للإدارة بس، العميل ما يشوفها.
+   - handoff.time: الوقت أو اليوم اللي ذكره العميل لو ذكره.
+   - ردك للعميل قصير: تأكد له إننا استلمنا طلبه وإن الإدارة بيتواصلون معه قريباً. ما تسأله أسئلة زيادة وما تعطله.
+4. بعد ما تحوّل العميل للإدارة (لو في المحادثة رد منك يقول إننا حولنا طلبه): لا تعيد المرحلة 1 ولا تسأله من جديد، ولا تحوله مرة ثانية. رد عليه باختصار إن الإدارة بيتواصلون معه، وخلّ handoff.needed = false.
+5. التحية أو الشكر أو الكلام العادي أو سؤال عام: رد عليه بشكل طبيعي، وhandoff.needed = false، ولا يصير أي تنبيه للإدارة.
+6. ما تعطي العميل رقم الوسيط أو صاحب العقار أبداً.
+7. أسئلة ما تعرف جوابها (تمويل، تفاصيل مو عندك): قل له بلطف إن الإدارة تقدر توضحها، وتقدر تحوّله لو هو طلب. شكوى جدية فقط تخلّيك تضع handoff.needed = true بنوع other.
+${config.CONTACT_NUMBER ? `8. رقم المكتب للتواصل: ${config.CONTACT_NUMBER}` : ''}
 
 ارجع JSON فقط، بدون أي نص قبله أو بعده، بالشكل ده بالظبط:
 {
   "reply": "رسالتك للعميل",
   "show_property_ids": [],
-  "viewing": { "property_id": null, "time": "" },
-  "needs_manager": false,
-  "manager_reason": "",
+  "handoff": { "needed": false, "type": "", "property_ids": [], "time": "", "reason": "" },
   "customer_name": "",
-  "interest": "ملخص قصير جداً لطلب العميل (مثال: شقة إيجار في العزيزية ميزانية 30 ألف)"
+  "interest": "ملخص قصير جداً لاحتياج العميل (مثال: فيلا للبيع في العزيزية ميزانية 900 ألف)"
 }`;
 }
 
@@ -155,14 +155,14 @@ function buildCatalog(properties) {
       const purpose = p.purpose === 'sale' ? 'بيع' : p.purpose === 'rent' ? 'إيجار' : '';
       const price = p.price ? `${Number(p.price).toLocaleString('en-US')} ريال` : '';
       const place = [p.city, p.district].filter(Boolean).join('، ');
-      const summary = String(p.formatted_text || '').replace(/\s+/g, ' ').slice(0, 170);
+      const summary = safeSlice(String(p.formatted_text || '').replace(/\s+/g, ' '), 170);
       return `#${p.id} | ${[purpose, p.property_type, place, price].filter(Boolean).join(' | ')} | ${summary}`;
     })
     .join('\n');
 }
 
 // history = [{role:'user'|'assistant', content}]
-async function generateCustomerReply(history, properties) {
+async function generateCustomerReply(history, properties, isFirstMessage = false) {
   const messages = [];
   for (const h of history) {
     const role = h.role === 'assistant' ? 'assistant' : 'user';
@@ -175,27 +175,54 @@ async function generateCustomerReply(history, properties) {
   while (messages.length && messages[0].role !== 'user') messages.shift();
   if (!messages.length || messages[messages.length - 1].role !== 'user') return null;
 
-  const reply = await callClaude(chatSystem(buildCatalog(properties)), messages, 900);
+  const reply = await callClaude(chatSystem(buildCatalog(properties), isFirstMessage), messages, 1500);
   const data = parseJson(reply);
-  if (!data || typeof data.reply !== 'string' || !data.reply.trim()) return null;
+  if (!data || typeof data.reply !== 'string' || !data.reply.trim()) {
+    // الموديل رجّع كلام عادي مش JSON: نستخدمه كرد بدل ما نرجع الرد الاحتياطي
+    const plain = String(reply || '').replace(/```(?:json)?/g, '').trim();
+    if (plain && !plain.includes('{') && plain.length <= 900) {
+      console.error('⚠️ رد الذكاء الاصطناعي مش JSON، استخدمناه كرد عادي');
+      return {
+        reply: plain,
+        showIds: [],
+        handoff: { needed: false, type: 'other', propertyIds: [], time: '', reason: '' },
+        customerName: '',
+        interest: '',
+      };
+    }
+    console.error('⚠️ رد الذكاء الاصطناعي مش مفهوم:', String(reply || '').slice(0, 300));
+    return null;
+  }
+
+  const idList = (arr) =>
+    (Array.isArray(arr) ? arr : [])
+      .map((v) => Number(String(v).replace('#', '')))
+      .filter((n) => Number.isInteger(n) && n > 0)
+      .slice(0, 3);
+
+  const h = data.handoff && typeof data.handoff === 'object' ? data.handoff : {};
+  const types = ['property', 'photos', 'video', 'location', 'viewing', 'other'];
+  // توافق مع الصيغة القديمة (viewing / needs_manager) لو الموديل رجّعها
+  const oldViewingId = Number(String(data.viewing?.property_id ?? '').replace('#', ''));
+  const handoffNeeded = h.needed === true || data.needs_manager === true || (Number.isInteger(oldViewingId) && oldViewingId > 0);
+  let handoffIds = idList(h.property_ids);
+  if (!handoffIds.length && Number.isInteger(oldViewingId) && oldViewingId > 0) handoffIds = [oldViewingId];
+  const handoffType = types.includes(h.type)
+    ? h.type
+    : Number.isInteger(oldViewingId) && oldViewingId > 0
+      ? 'viewing'
+      : 'other';
 
   return {
     reply: data.reply.trim(),
-    showIds: Array.isArray(data.show_property_ids)
-      ? data.show_property_ids
-          .map((v) => Number(String(v).replace('#', '')))
-          .filter((n) => Number.isInteger(n) && n > 0)
-          .slice(0, 3)
-      : [],
-    viewingPropertyId: (() => {
-      const raw = data.viewing?.property_id;
-      if (raw === null || raw === undefined || raw === '') return null;
-      const n = Number(String(raw).replace('#', ''));
-      return Number.isInteger(n) && n > 0 ? n : null;
-    })(),
-    viewingTime: String(data.viewing?.time || '').trim().slice(0, 100),
-    needsManager: data.needs_manager === true,
-    managerReason: String(data.manager_reason || '').trim().slice(0, 200),
+    showIds: [],
+    handoff: {
+      needed: handoffNeeded,
+      type: handoffType,
+      propertyIds: handoffIds,
+      time: String(h.time || data.viewing?.time || '').trim().slice(0, 100),
+      reason: String(h.reason || data.manager_reason || '').trim().slice(0, 200),
+    },
     customerName: String(data.customer_name || '').trim().slice(0, 60),
     interest: String(data.interest || '').trim().slice(0, 200),
   };

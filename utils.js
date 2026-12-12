@@ -105,7 +105,22 @@ function runInQueue(key, fn) {
   return next;
 }
 
+// يشيل أي نصف إيموجي مقطوع (surrogate يتيم) لأنه بيعمل JSON غير صالح ويرفضه Claude وواتساب
+function cleanSurrogates(text) {
+  return String(text == null ? '' : text).replace(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+    ''
+  );
+}
+
+// قص نص بطول معين من غير ما نقطع إيموجي من النص
+function safeSlice(text, max) {
+  return cleanSurrogates(String(text == null ? '' : text).slice(0, max));
+}
+
 module.exports = {
+  cleanSurrogates,
+  safeSlice,
   toEnglishDigits,
   normalizePhone,
   localPhone,

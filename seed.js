@@ -5,7 +5,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { pool } = require('./db');
 const ai = require('./ai');
-const { normalizePhone, stripPhones } = require('./utils');
+const { normalizePhone, stripPhones, safeSlice, cleanSurrogates } = require('./utils');
 
 const SEED_FILE = process.env.PROPERTIES_FILE || path.join(__dirname, 'properties.txt');
 
@@ -174,7 +174,7 @@ function parseCsv(text) {
 
 function cutNicely(text, max) {
   if (text.length <= max) return text;
-  const cut = text.slice(0, max);
+  const cut = safeSlice(text, max);
   const i = Math.max(cut.lastIndexOf('\n'), cut.lastIndexOf('. '), cut.lastIndexOf(' '));
   return (i > max * 0.6 ? cut.slice(0, i) : cut).trim();
 }

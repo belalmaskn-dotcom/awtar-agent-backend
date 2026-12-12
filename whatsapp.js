@@ -2,7 +2,7 @@
 const axios = require('axios');
 const config = require('./config');
 const { pool } = require('./db');
-const { normalizePhone, cleanTemplateParam } = require('./utils');
+const { normalizePhone, cleanTemplateParam, safeSlice, cleanSurrogates } = require('./utils');
 
 const SESSION_WINDOW_MS = 23 * 60 * 60 * 1000;
 
@@ -61,7 +61,7 @@ async function sendText(to, body) {
         recipient_type: 'individual',
         to: normalizePhone(to),
         type: 'text',
-        text: { preview_url: false, body: String(body || '').slice(0, 4000) },
+        text: { preview_url: false, body: safeSlice(body, 4000) },
       },
       { headers: headers(), timeout: 30000 }
     );
@@ -76,7 +76,7 @@ async function sendImage(to, imageUrl, caption = '') {
   if (!hasCredentials()) return { ok: false, error: 'no_credentials' };
   try {
     const image = { link: imageUrl };
-    if (caption) image.caption = String(caption).slice(0, 1000);
+    if (caption) image.caption = safeSlice(caption, 1000);
     const r = await axios.post(
       endpoint(),
       {

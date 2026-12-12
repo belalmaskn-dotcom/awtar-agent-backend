@@ -4,7 +4,7 @@ const config = require('./config');
 const { pool } = require('./db');
 const wa = require('./whatsapp');
 const ai = require('./ai');
-const { normalizePhone, localPhone, sleep } = require('./utils');
+const { normalizePhone, localPhone, sleep, safeSlice } = require('./utils');
 
 const HISTORY_LIMIT = 16;
 
@@ -119,7 +119,7 @@ async function upsertCustomer(phone, name) {
      ON CONFLICT (phone) DO UPDATE SET
        last_seen = NOW(),
        name = CASE WHEN customers.name = '' THEN EXCLUDED.name ELSE customers.name END`,
-    [phone, String(name || '').slice(0, 60)]
+    [phone, safeSlice(name, 60)]
   );
 }
 
@@ -217,6 +217,70 @@ ${time ? `\n⏰ الوقت المفضل للعميل: ${time}` : ''}
   return delivered;
 }
 
+const HANDOFF_LABEL = {
+  property: 'طلب عقار',
+  photos: 'طلب صور',
+  video: 'طلب فيديو',
+  location: 'طلب موقع',
+  viewing: 'طلب معاينة',
+  other: 'عميل يحتاج تدخلك',
+};
+const HANDOFF_ICON = { property: '🏡', photos: '🖼️', video: '🎬', location: '📍', viewing: '🏠', other: '🙋' };
+
+// تحويل العميل للإدارة: رقم العميل + طلبه + احتياجه + العقارات المرشحة وأرقام وسطائها
+async function notifyHandoff({ phone, customerName, type, properties, time, interest, reason, lastMessage }) {
+  const label = HANDOFF_LABEL[type] || HANDOFF_LABEL.other;
+  const icon = HANDOFF_ICON[type] || '🙋';
+  const customerLabel = customerName ? `${customerName} — ` : '';
+
+  const propLines = properties.map((p) => {
+    const local = p.broker_phone ? localPhone(p.broker_phone) : 'غير مسجل';
+    const intl = normalizePhone(p.broker_phone);
+    return `🏷️ #${p.id} — ${p.title}\n   👨‍💼 ${p.broker_name ? p.broker_name + ' — ' : ''}${local}${intl ? `\n   💬 https://wa.me/${intl}` : ''}`;
+  });
+
+  const text =
+`${icon} ${label}
+
+👤 العميل: ${customerLabel}+${phone}
+💬 تواصل معه: https://wa.me/${phone}
+${interest ? `\n🎯 احتياجه: ${interest}` : ''}${time ? `\n⏰ الوقت المفضل: ${time}` : ''}${reason ? `\n📝 ملاحظة: ${reason}` : ''}
+${propLines.length ? `\nالعقارات المرشحة وأرقام وسطائها:\n${propLines.join('\n')}` : '\n(ما حدد عقار معين — اعرف منه المطلوب)'}
+${lastMessage ? `\nآخر رسالة منه:\n${safeSlice(lastMessage, 300)}` : ''}`.replace(/\n{3,}/g, '\n\n');
+
+  const details =
+    `${interest ? 'احتياجه: ' + interest + ' — ' : ''}` +
+    (properties.length
+      ? properties.map((p) => `#${p.id} ${p.title} (الوسيط: ${p.broker_phone ? localPhone(p.broker_phone) : 'غير مسجل'})`).join(' | ')
+      : 'ما حدد عقار معين') +
+    `${time ? ` — الوقت: ${time}` : ''}`;
+
+  const delivered = await wa.alertManagers({ label: `${label} ${icon}`, phone, details, text });
+
+  const first = properties[0] || null;
+  const note = [label, interest ? `احتياجه: ${interest}` : '', time ? `الوقت: ${time}` : '', reason ? `ملاحظة: ${reason}` : '',
+    properties.length > 1 ? `عقارات مرشحة: ${properties.map((p) => '#' + p.id).join('، ')}` : '']
+    .filter(Boolean).join(' | ');
+
+  await pool.query(
+    `INSERT INTO manager_alerts
+       (kind, customer_phone, property_id, property_title, broker_name, broker_phone, note, delivered)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+    [
+      type === 'viewing' && properties.length === 1 ? 'viewing' : 'handoff',
+      phone,
+      first ? first.id : null,
+      first ? first.title : '',
+      first ? first.broker_name || '' : '',
+      first ? first.broker_phone || '' : '',
+      note,
+      delivered,
+    ]
+  );
+
+  return delivered;
+}
+
 async function notifyQuestion({ phone, customerName, reason, lastMessage }) {
   const customerLabel = customerName ? `${customerName} — ` : '';
   const text =
@@ -226,12 +290,12 @@ async function notifyQuestion({ phone, customerName, reason, lastMessage }) {
 💬 تواصل معه: https://wa.me/${phone}
 
 📝 السبب: ${reason || 'سؤال البوت ما قدر يجاوبه'}
-${lastMessage ? `\nآخر رسالة منه:\n${lastMessage.slice(0, 300)}` : ''}`;
+${lastMessage ? `\nآخر رسالة منه:\n${safeSlice(lastMessage, 300)}` : ''}`;
 
   const delivered = await wa.alertManagers({
     label: 'عميل يحتاج تدخلك 🙋',
     phone,
-    details: `${reason || 'سؤال البوت ما قدر يجاوبه'}${lastMessage ? ` — آخر رسالة: ${lastMessage.slice(0, 150)}` : ''}`,
+    details: `${reason || 'سؤال البوت ما قدر يجاوبه'}${lastMessage ? ` — آخر رسالة: ${safeSlice(lastMessage, 150)}` : ''}`,
     text,
   });
 
@@ -320,9 +384,10 @@ async function handleIncoming(message, contactName, report) {
   await saveMessage(phone, 'user', text);
 
   const history = await getHistory(phone);
+  const isFirstMessage = !history.some((h) => h.role === 'assistant');
   const recentUserText = history.filter((h) => h.role === 'user').slice(-4).map((h) => h.content).join(' ');
   const properties = await getActiveProperties(recentUserText);
-  const result = await ai.generateCustomerReply(history, properties);
+  const result = await ai.generateCustomerReply(history, properties, isFirstMessage);
 
   if (!result) {
     // الذكاء الاصطناعي ما اشتغل: نرد برد آمن وننبه المدير
@@ -339,63 +404,42 @@ async function handleIncoming(message, contactName, report) {
 
   await updateCustomerInfo(phone, { name: result.customerName, interest: result.interest });
 
-  // 1) رد البوت
+  // 1) رد البوت (البوت ما يبعت صور ولا بطاقات عقارات: ده شغل الإدارة)
   await wa.sendText(phone, result.reply);
   await saveMessage(phone, 'assistant', result.reply);
 
-  // 2) بطاقات العقارات بصورها
-  const byId = new Map(properties.map((p) => [p.id, p]));
-  for (const id of result.showIds) {
-    if (!byId.has(id)) continue;
-    const full = await getPropertyFull(id);
-    if (!full || full.status !== 'active') continue;
-    await sleep(500);
-    const sent = await sendPropertyCard(phone, full);
-    if (sent) {
-      await saveMessage(
-        phone,
-        'assistant',
-        `[أرسلنا للعميل بطاقة العقار #${full.id}: ${full.title}]`,
-        full.id
-      );
-    }
-  }
-
-  // 3) طلب معاينة → المدير
-  if (result.viewingPropertyId) {
-    const prop = await getPropertyFull(result.viewingPropertyId);
-    if (prop) {
-      // نمنع تكرار نفس التنبيه لنفس العميل والعقار خلال 6 ساعات
-      const dup = await pool.query(
-        `SELECT 1 FROM manager_alerts
-         WHERE kind = 'viewing' AND customer_phone = $1 AND property_id = $2
-           AND created_at > NOW() - INTERVAL '6 hours' LIMIT 1`,
-        [phone, prop.id]
-      );
-      if (!dup.rowCount) {
-        await notifyViewing({
-          phone,
-          customerName: await customerName(phone),
-          property: prop,
-          time: result.viewingTime,
-        });
-      }
-    }
-  } else if (result.needsManager) {
-    const recent = await pool.query(
+  // 2) تحويل للإدارة: بس لما العميل يطلب العقار/صور/فيديو/موقع/معاينة...
+  if (result.handoff.needed) {
+    const h = result.handoff;
+    const dup = await pool.query(
       `SELECT 1 FROM manager_alerts
-       WHERE kind = 'question' AND customer_phone = $1 AND created_at > NOW() - INTERVAL '3 hours' LIMIT 1`,
-      [phone]
+       WHERE kind IN ('viewing','handoff') AND customer_phone = $1 AND created_at > NOW() - INTERVAL '3 hours'
+         AND note LIKE $2 LIMIT 1`,
+      [phone, `${HANDOFF_LABEL[h.type] || HANDOFF_LABEL.other}%`]
     );
-    if (!recent.rowCount) {
-      await notifyQuestion({
+    if (!dup.rowCount) {
+      const props = [];
+      for (const id of h.propertyIds) {
+        const full = await getPropertyFull(id);
+        if (full) props.push(full);
+      }
+      await notifyHandoff({
         phone,
         customerName: await customerName(phone),
-        reason: result.managerReason,
+        type: h.type,
+        properties: props,
+        time: h.time,
+        interest: result.interest || (await customerInterest(phone)),
+        reason: h.reason,
         lastMessage: text,
       });
     }
   }
+}
+
+async function customerInterest(phone) {
+  const r = await pool.query(`SELECT interest FROM customers WHERE phone = $1`, [phone]);
+  return r.rows[0]?.interest || '';
 }
 
 async function customerName(phone) {
