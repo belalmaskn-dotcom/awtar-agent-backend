@@ -278,11 +278,42 @@ async function handleIncoming(message, contactName, report) {
   await upsertCustomer(phone, contactName);
 
   if (!text) {
-    await saveMessage(phone, 'user', '[رسالة غير نصية]');
-    const reply =
+    const type = message.type;
+    let label = '[رسالة غير نصية]';
+    let reply =
       'أهلاً بك 🌹 حالياً أقدر أرد على الرسائل المكتوبة بس، تقدر تكتب لي طلبك (بيع أو إيجار، نوع العقار، الحي) وأنا حاضر.';
+    let alertManager = false;
+
+    if (type === 'audio') {
+      label = '[رسالة صوتية]';
+      reply =
+        'وصلتني رسالتك الصوتية 🎙️ بس ما أقدر أسمع الصوت حالياً. تكرم اكتب لي طلبك (بيع أو إيجار، نوع العقار، الحي) وأعرض لك المناسب، وفريقنا أيضاً بيتواصل معك قريباً 🌹';
+      alertManager = true;
+    } else if (type === 'sticker') {
+      label = '[ستيكر]';
+      reply =
+        'أهلاً وسهلاً فيك 🌹 كيف أقدر أخدمك؟ اكتب لي طلبك (بيع أو إيجار، نوع العقار، الحي) وأعرض لك العقارات المناسبة.';
+    }
+
+    await saveMessage(phone, 'user', label);
     await wa.sendText(phone, reply);
     await saveMessage(phone, 'assistant', reply);
+
+    if (alertManager) {
+      const recent = await pool.query(
+        `SELECT 1 FROM manager_alerts
+         WHERE kind = 'question' AND customer_phone = $1 AND created_at > NOW() - INTERVAL '3 hours' LIMIT 1`,
+        [phone]
+      );
+      if (!recent.rowCount) {
+        await notifyQuestion({
+          phone,
+          customerName: await customerName(phone),
+          reason: 'العميل أرسل رسالة صوتية والبوت ما يقدر يسمعها — تواصل معه',
+          lastMessage: label,
+        });
+      }
+    }
     return;
   }
 
