@@ -6,6 +6,7 @@ const { pool, initDb } = require('./db');
 const { handleIncoming } = require('./brain');
 const { registerDashboard } = require('./dashboard');
 const report = require('./report');
+const { runSeed } = require('./seed');
 const { normalizePhone, runInQueue, riyadhDateString, shiftDate } = require('./utils');
 
 const app = express();
@@ -218,6 +219,9 @@ async function start() {
   });
 
   report.startDailyReportScheduler();
+
+  // إضافة العقارات الجديدة من ملف properties.txt (في الخلفية)
+  runSeed().catch((err) => console.error('Seed error:', err.message));
 }
 
 start().catch((err) => {
